@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "financial-analyst": {
+      "command": "C:\Users\divya\Financial-Analyst-MCP-Server\.venv\Scripts\python.exe",
+      "args": ["C:\Users\divya\Financial-Analyst-MCP-Server\server.py"]
+    }
+  }
+}

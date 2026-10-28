@@ -1,0 +1,267 @@
+=====================================================================
+  MCP-POWERED FINANCIAL ANALYST - ARCHITECTURE WALKTHROUGH
+=====================================================================
+
+Read this top to bottom. Each section builds on the previous one.
+
+
+---------------------------------------------------------------------
+1. THE ONE-SENTENCE PITCH
+---------------------------------------------------------------------
+An LLM (Claude Desktop / Cursor) gets two tools over MCP: one fetches
+real price data, the other does the math and draws a chart. The model
+NEVER makes up numbers. It only explains what the tools return.
+
+
+---------------------------------------------------------------------
+2. WHAT IS MCP? (the 30-second version)
+---------------------------------------------------------------------
+MCP (Model Context Protocol) is a standard way for an AI app to call
+functions you write.
+
+  - Your program is the "MCP server". It lists its tools, and each tool
+    has a name, a description and a JSON schema for its inputs.
+  - Claude Desktop / Cursor is the "MCP host/client". It starts your
+    server as a subprocess and talks to it over stdin/stdout with
+    JSON-RPC messages.
+  - The LLM reads the tool descriptions, decides when to call a tool,
+    and the host sends the call to your server and gets the result.
+
+So there is no prompt hacking. The model makes a typed function call
+and gets JSON back.
+
+
+---------------------------------------------------------------------
+3. BIG-PICTURE DIAGRAM
+---------------------------------------------------------------------
+
+   You: "How did MSFT do in H1 2025? Is the trend up?"
+        |
+        v
+ +-------------------------------+
+ |  MCP HOST                     |   Claude Desktop or Cursor
+ |  (LLM decides what to call)   |
+ +-------------------------------+
+        |  JSON-RPC over stdio
+        |  tools/call analyze_stock {ticker:"MSFT", start_date:..., ...}
+        v
+ +-------------------------------------------------------------+
+ |  server.py   (MCP LAYER - thin)                             |
+ |                                                             |
+ |   @mcp.tool fetch_market_data    @mcp.tool analyze_stock    |
+ |        |                               |                    |
+ |        +---------------+---------------+                    |
+ |                        |  _load(): turns ValueError into    |
+ |                        |  ToolError so the LLM sees why     |
+ +------------------------|------------------------------------+
+                          v
+ +-------------------------------------------------------------+
+ |  financial_analyst/   (CORE LOGIC - plain Python, no MCP)   |
+ |                                                             |
+ |  data.py                         analysis.py                |
+ |  -------                         -----------                |
+ |  validate_request()              add_indicators()           |
+ |  fetch_price_history() ---df---> compute_metrics()          |
+ |  to_records()                    build_chart()              |
+ +-------------------------------------------------------------+
+          |                                   |
+          v                                   v
+   Yahoo Finance (yfinance)          charts/<TICKER>_..._.html
+   (internet, real data)             (interactive Plotly file)
+
+
+---------------------------------------------------------------------
+4. FILE MAP
+---------------------------------------------------------------------
+server.py                        MCP server. Registers the 2 tools,
+                                 caps response size, maps errors.
+financial_analyst/data.py        Tool 1 internals: validate + fetch +
+                                 serialize price data.
+financial_analyst/analysis.py    Tool 2 internals: indicators,
+                                 metrics, chart.
+tests/test_analysis.py           16 offline tests on synthetic data
+                                 (no network needed).
+requirements.txt                 Dependencies (mcp 2.x, yfinance,
+                                 pandas, numpy, plotly, pytest).
+claude_desktop_config.example.json
+                                 Paste into Claude Desktop's config.
+charts/                          Generated charts (git-ignored).
+
+
+---------------------------------------------------------------------
+5. THE TWO TOOLS (the contract the LLM sees)
+---------------------------------------------------------------------
+
+TOOL 1: fetch_market_data(ticker, start_date, end_date, interval="daily")
+  Purpose : the "data pipeline". Returns raw OHLCV rows.
+  Inputs  : ticker "AAPL", dates "YYYY-MM-DD" (both inclusive),
+            interval "daily" | "weekly" | "monthly"
+  Output  : {
+              ticker, interval, first_date, last_date,
+              row_count, total_rows_available, truncated,
+              prices: [{date, open, high, low, close, volume}, ...]
+            }
+  Note    : capped at the 500 most recent rows (truncated=true) so
+            the result fits in the LLM's context window.
+
+TOOL 2: analyze_stock(ticker, start_date, end_date, interval="daily")
+  Purpose : the "analyst". Fetches data itself, computes metrics and
+            saves a chart.
+  Output  : {
+              ticker, interval, first_date, last_date,
+              metrics: {
+                start_price, end_price, return_pct,
+                high, high_date, low, low_date,
+                ma7, ma30,
+                volatility_annualized_pct, max_drawdown_pct,
+                best_period {date, return_pct},
+                worst_period {date, return_pct},
+                trend_signal, data_points
+              },
+              chart_path
+            }
+
+WHY DOES analyze_stock FETCH ITS OWN DATA instead of taking Tool 1's
+output as input?
+  If the LLM had to pass 500 rows of prices back in as an argument,
+  that would waste tokens and the model could copy numbers wrongly.
+  Passing only (ticker, dates, interval) keeps the data path
+  machine-to-machine. The LLM never touches the raw numbers.
+
+
+---------------------------------------------------------------------
+6. REQUEST LIFECYCLE (step by step)
+---------------------------------------------------------------------
+ 1. Host starts:  .venv\Scripts\python.exe server.py   (stdio)
+ 2. Host asks "tools/list". The server returns the 2 tools plus JSON
+    schemas built automatically from the Python type hints and
+    docstrings.
+ 3. User asks a question. The LLM picks analyze_stock and fills in
+    the arguments.
+ 4. server.analyze_stock -> _load -> data.fetch_price_history
+      a. validate_request: normalize ticker, check interval/dates
+         (fails fast, no network call wasted)
+      b. yfinance .history(...) with end + 1 day (yfinance's end is
+         exclusive)
+      c. keep OHLCV, drop NaN closes, strip timezone, sort by date
+ 5. analysis.compute_metrics(df, interval)
+      add_indicators -> MA7, MA30, Return, +/-2 sigma band
+      then return %, annualized volatility, drawdown, best/worst,
+      trend signal
+ 6. analysis.build_chart -> writes charts/MSFT_2025-01-02_..._daily.html
+ 7. A dict is returned. The SDK serializes it to JSON and sends it to
+    the host.
+ 8. The LLM writes the report using ONLY those numbers (the server's
+    `instructions` field tells it to).
+
+
+---------------------------------------------------------------------
+7. THE MATH (know how to explain each one)
+---------------------------------------------------------------------
+Moving average (MA7 / MA30)
+    mean of the last 7 / 30 closes. Uses close.rolling(n).mean().
+    The first n-1 values are NaN on purpose (not enough history).
+    "7-day" really means 7 PERIODS, so on weekly data it's 7 weeks.
+
+Return %
+    (last_close / first_close - 1) * 100
+
+Period returns
+    close.pct_change(), which is r_t = P_t / P_(t-1) - 1
+
+Annualized volatility %
+    std(period returns, ddof=1) * sqrt(periods_per_year) * 100
+    periods_per_year: daily 252 (trading days), weekly 52, monthly 12.
+    Annualizing makes the different intervals comparable.
+
+Max drawdown %
+    running_peak = close.cummax()
+    drawdown     = close / running_peak - 1
+    max_dd       = min(drawdown) * 100     -> e.g. -20.56
+    This is O(n): one pass for cummax, one for the min.
+
+Volatility band (chart only)
+    MA30 +/- 2 * rolling_std_30(close)   (Bollinger-style)
+
+Trend signal (a simple rule, not advice)
+    bullish  : price > MA30 AND MA7 > MA30
+    bearish  : price < MA30 AND MA7 < MA30
+    mixed    : anything else
+    insufficient data : fewer than 30 points, so MA30 doesn't exist
+
+
+---------------------------------------------------------------------
+8. ERROR HANDLING DESIGN
+---------------------------------------------------------------------
+  Bad input  (empty ticker, "hourly", "01/02/2024", start >= end,
+              future start)
+       -> MarketDataError (a ValueError) raised in data.py
+  No data    (fake ticker, weekend-only window)
+       -> MarketDataError("No price data returned for ...")
+  Too few rows for metrics (< 2)
+       -> ValueError in compute_metrics
+
+  server.py re-raises all of these as mcp ToolError. Why: in MCP SDK
+  2.x a normal exception shows up to the client only as "Error
+  executing tool X" (its message is hidden on purpose so internal
+  details don't leak). ToolError says "this is an expected, safe
+  message", so the LLM sees e.g. "interval must be one of [...]" and
+  can retry with fixed arguments.
+
+  Real bugs (anything else) still stay hidden from the client and get
+  logged on the server. That's the right default.
+
+
+---------------------------------------------------------------------
+9. KEY DESIGN DECISIONS (interview talking points)
+---------------------------------------------------------------------
+ * Separation of concerns: the core logic (financial_analyst/) has
+   zero MCP imports. You could reuse it in a FastAPI app, a CLI or a
+   notebook. server.py is a thin adapter.
+ * Testability: the core functions take or return DataFrames, so tests
+   use synthetic prices. That makes them deterministic, fast and
+   offline.
+ * Validate before I/O: input checks are cheap and give better errors.
+ * Bounded outputs: the 500-row cap plus the `truncated` flag protects
+   the context window. The LLM is told to use weekly/monthly for long
+   ranges.
+ * Adjusted prices (auto_adjust=True): splits and dividends don't
+   create fake crashes or spikes in returns.
+ * Inclusive end date: fixes yfinance's exclusive `end`.
+ * Absolute chart path: Claude Desktop starts the server from an
+   unknown working directory, so paths are anchored to server.py's
+   location.
+ * HTML charts: interactive, and no extra native dependency (PNG would
+   need kaleido).
+ * No hallucinated numbers: every number in the final answer comes
+   from a tool result, and the server instructions say so explicitly.
+
+
+---------------------------------------------------------------------
+10. HOW YOU COULD EXTEND IT (good "what next?" answers)
+---------------------------------------------------------------------
+ - compare_stocks(tickers[], ...) for relative performance and
+   correlation
+ - Caching (functools.lru_cache or a local parquet/SQLite cache) to
+   avoid hitting Yahoo repeatedly for the same window
+ - Another provider (Finnhub / Alpha Vantage) behind the same
+   fetch_price_history interface, chosen with a `source` parameter or
+   used as a fallback
+ - More indicators: RSI, MACD, Sharpe ratio (return / volatility,
+   minus the risk-free rate), beta vs SPY
+ - Return the chart as an MCP image content block so it shows inline
+ - Run over HTTP (mcp.run("streamable-http")) to share it with a team
+
+
+---------------------------------------------------------------------
+11. HOW TO RUN
+---------------------------------------------------------------------
+  Setup (already done):  python -m venv .venv
+                         .venv\Scripts\python -m pip install -r requirements.txt
+  Tests:                 .venv\Scripts\python -m pytest
+  Run server:            .venv\Scripts\python server.py   (waits on stdio,
+                         which is normal)
+  Claude Desktop:        copy claude_desktop_config.example.json into
+                         %APPDATA%\Claude\claude_desktop_config.json,
+                         then restart Claude Desktop.
+  Cursor:                Settings -> MCP -> add the same command/args.

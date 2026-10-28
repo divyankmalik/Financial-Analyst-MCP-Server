@@ -1,0 +1,194 @@
+"""MCP server exposing two tools: fetch_market_data and analyze_stock.
+
+Run directly (stdio transport):   python server.py
+Inspect with the MCP dev UI:      mcp dev server.py
+
+YOUR TASK: implement _load, fetch_market_data and analyze_stock.
+
+NOTE: the docstring of each @mcp.tool function is NOT a comment for you. It is
+the tool description the LLM reads, so keep it short and accurate. The
+interview-style instructions are in the # comments above each function.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
+
+from financial_analyst.analysis import build_chart, compute_metrics
+from financial_analyst.data import fetch_price_history, to_records
+
+# Given: Claude Desktop / Cursor start this server from an unknown working
+# directory, so save charts next to this file, not in the CWD.
+CHART_DIR = Path(__file__).resolve().parent / "charts"
+
+# Given: the most price rows one tool response may contain.
+MAX_ROWS = 500
+
+mcp = MCPServer(
+    "financial-analyst",
+    instructions=(
+        "Financial analyst tools. Use analyze_stock for summaries and trends; use "
+        "fetch_market_data only when raw prices are needed. Report only numbers the "
+        "tools return - never invent prices or metrics."
+    ),
+)
+
+
+# ---------------------------------------------------------------------------
+# QUESTION
+#     Implement _load(ticker, start_date, end_date, interval). It is a wrapper
+#     around fetch_price_history that both tools use.
+#
+# INPUT
+#     Same four arguments as fetch_price_history.
+#
+# OUTPUT
+#     The DataFrame returned by fetch_price_history.
+#
+# REQUIREMENTS
+#     - If fetch_price_history raises a ValueError (MarketDataError is a
+#       subclass), re-raise it as ToolError with the SAME message. Keep the
+#       original exception chained.
+#     - Do NOT catch any other exception types.
+#
+# WHY THIS EXISTS (understand this, it's a great interview point)
+#     In MCP SDK 2.x, if a tool raises an ordinary exception, the client only
+#     sees "Error executing tool X". The real message is hidden on purpose so
+#     internal details don't leak. A ToolError means "this message is safe to
+#     show", so the LLM sees e.g. "interval must be one of [...]" and can retry
+#     with fixed arguments.
+#
+# FOLLOW-UP
+#     - Why convert only ValueError, and not every Exception?
+#     - What does `raise X from exc` do, and why keep the chain?
+# ---------------------------------------------------------------------------
+def _load(ticker: str, start_date: str, end_date: str, interval: str):
+    raise NotImplementedError
+
+
+# ---------------------------------------------------------------------------
+# QUESTION
+#     Implement the MCP tool fetch_market_data(ticker, start_date, end_date, interval).
+#     It returns raw price data in a form the LLM can read.
+#
+# INPUT
+#     ticker     : str - e.g. "AAPL"
+#     start_date : str - "YYYY-MM-DD", inclusive
+#     end_date   : str - "YYYY-MM-DD", inclusive
+#     interval   : str - "daily" | "weekly" | "monthly", default "daily"
+#
+# OUTPUT - a dict with exactly these keys:
+#     ticker               : str  - upper-cased, stripped
+#     interval             : str
+#     first_date           : str  - "YYYY-MM-DD" of the first row RETURNED
+#     last_date            : str  - "YYYY-MM-DD" of the last row RETURNED
+#     row_count            : int  - number of rows returned
+#     total_rows_available : int  - number of rows before any truncation
+#     truncated            : bool - True if rows were dropped
+#     prices               : list[dict] - built with to_records
+#
+# REQUIREMENTS
+#     - Load the data with _load (so bad input reaches the LLM as a readable error).
+#     - If there are more than MAX_ROWS rows, keep only the MOST RECENT MAX_ROWS
+#       and set truncated=True.
+#
+# EXAMPLE
+#     fetch_market_data("aapl", "2025-01-01", "2025-03-31", "weekly")
+#     -> {"ticker": "AAPL", "interval": "weekly", "first_date": "2025-01-01",
+#         "last_date": "2025-03-26", "row_count": 13, "total_rows_available": 13,
+#         "truncated": False, "prices": [{"date": "2025-01-01", "open": ..., ...}, ...]}
+#
+#     fetch_market_data("SPY", "2018-01-01", "2025-12-31")   # about 2000 daily rows
+#     -> row_count 500, total_rows_available 2011, truncated True
+#
+# FOLLOW-UP
+#     - Why cap the number of rows at all?
+#     - Why keep the MOST RECENT rows instead of the oldest?
+#     - Instead of truncating, what else could you do? (raise an error, downsample,
+#       paginate) What are the trade-offs?
+# ---------------------------------------------------------------------------
+@mcp.tool()
+def fetch_market_data(
+    ticker: str, start_date: str, end_date: str, interval: str = "daily"
+) -> dict:
+    """Fetch historical OHLCV price data for a stock from Yahoo Finance.
+
+    Args:
+        ticker: Stock symbol, e.g. "AAPL".
+        start_date: First date, YYYY-MM-DD (inclusive).
+        end_date: Last date, YYYY-MM-DD (inclusive).
+        interval: "daily", "weekly", or "monthly".
+
+    Returns a dict with ticker, interval, the actual first/last trading dates,
+    row_count, a `truncated` flag, and `prices` (list of {date, open, high, low,
+    close, volume}). If more than 500 rows match, only the most recent 500 are
+    returned and `truncated` is true - use a coarser interval for long ranges.
+    """
+    raise NotImplementedError
+
+
+# ---------------------------------------------------------------------------
+# QUESTION
+#     Implement the MCP tool analyze_stock(ticker, start_date, end_date, interval).
+#     It is the "analyst": it fetches the data, computes metrics, saves a chart,
+#     and returns a short summary.
+#
+# INPUT
+#     Same four arguments as fetch_market_data.
+#
+# OUTPUT - a dict with exactly these keys:
+#     ticker     : str  - upper-cased, stripped
+#     interval   : str
+#     first_date : str  - "YYYY-MM-DD" of the first trading day in the data
+#     last_date  : str  - "YYYY-MM-DD" of the last trading day in the data
+#     metrics    : dict - the output of compute_metrics
+#     chart_path : str  - absolute path of the HTML chart from build_chart, saved in CHART_DIR
+#
+# REQUIREMENTS
+#     - Load the data with _load.
+#     - If compute_metrics raises ValueError (e.g. only 1 trading day in the
+#       window), re-raise it as ToolError, the same way _load does.
+#     - Return the chart path as a str, not a Path (a Path isn't JSON).
+#     - Do NOT include the raw price rows in the response.
+#
+# EXAMPLE
+#     analyze_stock("MSFT", "2025-01-01", "2025-06-30")
+#     -> {"ticker": "MSFT", "interval": "daily", "first_date": "2025-01-02",
+#         "last_date": "2025-06-30",
+#         "metrics": {"return_pct": 19.29, "volatility_annualized_pct": 29.79,
+#                     "max_drawdown_pct": -20.56, "trend_signal": "bullish", ...},
+#         "chart_path": "C:\\...\\charts\\MSFT_2025-01-02_2025-06-30_daily.html"}
+#
+# FOLLOW-UP (design)
+#     - Why does this tool fetch its own data instead of taking the output of
+#       fetch_market_data as an argument? (Think about tokens, and whether the
+#       LLM could copy numbers wrongly.)
+#     - Why is first_date "2025-01-02" when start_date was "2025-01-01"?
+#     - How would you show the chart inside the chat instead of saving a file?
+# ---------------------------------------------------------------------------
+@mcp.tool()
+def analyze_stock(
+    ticker: str, start_date: str, end_date: str, interval: str = "daily"
+) -> dict:
+    """Analyze a stock over a date range and save an interactive price chart.
+
+    Args:
+        ticker: Stock symbol, e.g. "AAPL".
+        start_date: First date, YYYY-MM-DD (inclusive).
+        end_date: Last date, YYYY-MM-DD (inclusive).
+        interval: "daily", "weekly", or "monthly".
+
+    Returns a summary dict: start/end price, return_pct, high/low with dates,
+    latest 7- and 30-period moving averages, annualized volatility %, max
+    drawdown %, best/worst single period, a trend_signal
+    (bullish/bearish/mixed/insufficient data), and chart_path (an HTML file).
+    Base any commentary on these numbers only.
+    """
+    raise NotImplementedError
+
+
+if __name__ == "__main__":
+    mcp.run()
