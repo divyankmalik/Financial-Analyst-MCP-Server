@@ -55,7 +55,23 @@ def _parse_date(value: str, name: str) -> date:
         - Which exceptions can datetime.strptime raise, and for which inputs?
         - Why might you use `raise ... from None` here?
     """
-    raise NotImplementedError
+    # Reject None and empty strings up front.
+    if not value or not name:
+        raise MarketDataError(f"empty value or name given. The name and value received are {name} and {value}")
+
+    # Only the two date arguments are expected as labels.
+    if name not in ["start_date","end_date"]:
+        raise MarketDataError("Invalid name error")
+    try:
+        # strptime checks the format and that the day is real (no Feb 30);
+        # .date() drops the time part, since it returns a datetime.
+        return datetime.strptime(value, "%Y-%m-%d").date()
+    # ValueError: wrong format or impossible date. TypeError: value isn't a string.
+    except ValueError:
+        raise MarketDataError(f"{name} must be in YYYY-MM-DD format, got {value}")
+    except (ValueError, TypeError):
+        raise MarketDataError(f"{name} must be in YYYY-MM-DD format, got {value}")
+
 
 
 def validate_request(
@@ -100,7 +116,35 @@ def validate_request(
         - Why define a custom exception class instead of raising a plain ValueError?
         - The caller here is an LLM, not a human. How should that affect your error messages?
     """
-    raise NotImplementedError
+    
+    # `or ""` turns None into an empty string, so .strip() can't crash on it.
+    ticker = (ticker or "").strip().upper()
+
+    # An empty string is falsy, so this catches None, "" and "   ".
+    if not ticker:
+        raise MarketDataError(f"The ticker provided is empty. Please enter your ticker value")
+    # `in` on a dict checks its keys: daily, weekly, monthly.
+    if interval not in INTERVALS:
+        raise MarketDataError(f"interval must be daily, weekly or monthly, got {interval!r}")
+
+    # Convert both strings to date objects so they can be compared below.
+    starting_date = _parse_date(start_date, "start_date")
+    ending_date = _parse_date(end_date, "end_date")
+
+    # A window starting in the future can't have any price data yet.
+    if starting_date > date.today():
+        raise MarketDataError(f"Invalid start_date should  be in the future")
+
+
+    # Start must be strictly before end, so equal dates are rejected too.
+    if not starting_date < ending_date:
+        raise MarketDataError(f"The start_date is either equal to or greater than end_date")
+
+    # Everything is checked: return the cleaned-up values.
+    return (ticker, starting_date, ending_date, interval)
+
+
+    
 
 
 def fetch_price_history(
@@ -153,7 +197,42 @@ def fetch_price_history(
         - How would you change this so you can swap Yahoo for Finnhub or Alpha Vantage?
         - How would you avoid downloading the same data twice? (caching)
     """
-    raise NotImplementedError
+    # Check the inputs first, so a bad request never reaches the network.
+    ticker, start, end, interval = validate_request(ticker, start_date, end_date, interval)
+
+    try:
+        df = yf.Ticker(ticker).history(
+            start=start.isoformat(),
+            # yfinance's end is exclusive, so add a day to include end_date.
+            end=(end + timedelta(days=1)).isoformat(),
+            # Translate our name to Yahoo's code, e.g. "weekly" -> "1wk".
+            interval=INTERVALS[interval],
+            # Adjust for splits and dividends, so a split doesn't look like a crash.
+            auto_adjust=True,
+        )
+    # A network or Yahoo failure, which is different from bad input.
+    except Exception as e:
+        raise RuntimeError(f"Could not fetch data for {ticker!r}") from e
+
+    # A fake ticker or a window with no trading days gives an empty table, not an error.
+    if df.empty:
+        raise MarketDataError(
+            f"No price data returned for {ticker} between {start} and {end}. "
+            "Check the ticker symbol and date range."
+        )
+
+    # Keep only the five price columns, and drop rows with no closing price.
+    df = df[PRICE_COLUMNS].dropna(subset=["Close"])
+    # Make sure the index holds real dates.
+    df.index = pd.to_datetime(df.index)
+    # Yahoo's dates carry a timezone: remove it so they serialize cleanly.
+    if df.index.tz is not None:
+        df.index = df.index.tz_localize(None)
+    # to_records relies on this name.
+    df.index.name = "Date"
+    # Oldest to newest, which the rolling calculations depend on.
+    return df.sort_index()
+
 
 
 def to_records(df: pd.DataFrame) -> list[dict]:
@@ -191,4 +270,12 @@ def to_records(df: pd.DataFrame) -> list[dict]:
         - If someone asks for 10 years of daily data, how big is the result?
           What would you do about it?
     """
-    raise NotImplementedError
+    # Move the Date index into a regular column. This makes a new table, so the
+    # caller's df isn't modified.
+    out = df.reset_index()
+    # Timestamps can't go into JSON, so turn the dates into "YYYY-MM-DD" text.
+    out["Date"] = out["Date"].dt.strftime("%Y-%m-%d")
+    # Date, Open, ... -> date, open, ...
+    out.columns = [c.lower() for c in out.columns]
+    # Round to keep the payload small, then build one dict per row.
+    return out.round(4).to_dict(orient="records")
