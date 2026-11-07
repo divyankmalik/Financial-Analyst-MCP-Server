@@ -66,7 +66,12 @@ mcp = MCPServer(
 #     - What does `raise X from exc` do, and why keep the chain?
 # ---------------------------------------------------------------------------
 def _load(ticker: str, start_date: str, end_date: str, interval: str):
-    raise NotImplementedError
+    try:
+        return fetch_price_history(ticker, start_date, end_date, interval)
+    except ValueError as exc:
+        raise ToolError(str(exc)) from exc
+
+
 
 
 # ---------------------------------------------------------------------------
@@ -127,7 +132,29 @@ def fetch_market_data(
     close, volume}). If more than 500 rows match, only the most recent 500 are
     returned and `truncated` is true - use a coarser interval for long ranges.
     """
-    raise NotImplementedError
+    # Bad input becomes a ToolError the LLM can read and fix.
+    df = _load(ticker, start_date, end_date, interval)
+
+    # Keep the response small enough for the LLM's context window: if there are
+    # too many rows, keep only the most recent ones (usually the most relevant).
+    total = len(df)
+    truncated = total > MAX_ROWS
+    if truncated:
+        df = df.tail(MAX_ROWS)
+
+    return {
+        "ticker": ticker.strip().upper(),
+        "interval": interval,
+        # Dates of the rows actually returned, which can differ from the request
+        # (weekends, holidays, truncation).
+        "first_date": df.index[0].strftime("%Y-%m-%d"),
+        "last_date": df.index[-1].strftime("%Y-%m-%d"),
+        "row_count": len(df),
+        "total_rows_available": total,
+        # Tells the LLM data was cut, so it can ask for a weekly/monthly interval.
+        "truncated": truncated,
+        "prices": to_records(df),
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -187,7 +214,31 @@ def analyze_stock(
     (bullish/bearish/mixed/insufficient data), and chart_path (an HTML file).
     Base any commentary on these numbers only.
     """
-    raise NotImplementedError
+    # Bad input becomes a ToolError the LLM can read and fix.
+    df = _load(ticker, start_date, end_date, interval)
+    symbol = ticker.strip().upper()
+
+    # compute_metrics raises ValueError if there's too little data (e.g. a window
+    # with only one trading day). Convert it the same way _load does.
+    try:
+        metrics = compute_metrics(df, interval)
+    except ValueError as exc:
+        raise ToolError(str(exc)) from exc
+
+    # Saved next to server.py (CHART_DIR), whatever folder the server was started from.
+    chart_path = build_chart(df, symbol, interval, CHART_DIR)
+
+    # Only the summary goes back to the LLM, not the raw price rows: that keeps the
+    # response small and leaves no numbers for the model to copy wrongly.
+    return {
+        "ticker": symbol,
+        "interval": interval,
+        "first_date": df.index[0].strftime("%Y-%m-%d"),
+        "last_date": df.index[-1].strftime("%Y-%m-%d"),
+        "metrics": metrics,
+        # A Path object can't go into JSON, so send it as text.
+        "chart_path": str(chart_path),
+    }
 
 
 if __name__ == "__main__":

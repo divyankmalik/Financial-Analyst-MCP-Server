@@ -67,8 +67,7 @@ def _parse_date(value: str, name: str) -> date:
         # .date() drops the time part, since it returns a datetime.
         return datetime.strptime(value, "%Y-%m-%d").date()
     # ValueError: wrong format or impossible date. TypeError: value isn't a string.
-    except ValueError:
-        raise MarketDataError(f"{name} must be in YYYY-MM-DD format, got {value}")
+    
     except (ValueError, TypeError):
         raise MarketDataError(f"{name} must be in YYYY-MM-DD format, got {value}")
 
@@ -133,7 +132,9 @@ def validate_request(
 
     # A window starting in the future can't have any price data yet.
     if starting_date > date.today():
-        raise MarketDataError(f"Invalid start_date should  be in the future")
+        raise MarketDataError(f"start_date ({starting_date}) is in the future")
+
+
 
 
     # Start must be strictly before end, so equal dates are rejected too.

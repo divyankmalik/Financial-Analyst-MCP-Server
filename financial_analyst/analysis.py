@@ -55,7 +55,21 @@ def add_indicators(df: pd.DataFrame) -> pd.DataFrame:
         - On WEEKLY data, what does "MA7" actually measure?
         - What is a Bollinger band, and what does a price above the upper band suggest?
     """
-    raise NotImplementedError
+    out = df.copy()
+    close = out["Close"]
+
+    out["MA7"] = close.rolling(7).mean()
+    out["MA30"] = close.rolling(30).mean()
+
+    out["Return"] = close.pct_change()
+
+    std30 = close.rolling(30).std()
+
+    out["BandUpper"] = out["MA30"] + 2 * std30
+
+    out["BandLower"] = out["MA30"] - 2 * std30
+
+    return out
 
 
 def _last_valid(series: pd.Series) -> float | None:
@@ -76,7 +90,17 @@ def _last_valid(series: pd.Series) -> float | None:
         [1.0, 2.0, NaN]          -> 2.0
         [NaN, NaN]               -> None
     """
-    raise NotImplementedError
+    valid = series.dropna()
+
+    if valid.empty:
+        return None
+
+    last = valid.iloc[-1]
+
+    return round(float(last), 4)
+    
+
+
 
 
 def compute_metrics(df: pd.DataFrame, interval: str = "daily") -> dict:
@@ -147,7 +171,88 @@ def compute_metrics(df: pd.DataFrame, interval: str = "daily") -> dict:
         - Is "bullish" here investment advice? What are the limits of this signal?
         - How would you add a Sharpe ratio? What extra input would you need?
     """
-    raise NotImplementedError
+    if "Close" not in df:
+        raise ValueError
+    if len(df) < 2:
+        raise ValueError
+    if interval not in PERIODS_PER_YEAR:
+        raise ValueError
+
+    ind     = add_indicators(df)
+    close   = ind["Close"].astype(float)
+    returns = ind["Return"].dropna() 
+    start_price = close.iloc[0]
+    end_price = close.iloc[-1]
+
+    return_pct = (end_price / start_price - 1) * 100
+    high,high_date = close.max()  , close.idxmax()  
+    low , low_date = close.min()  , close.idxmin() 
+    ma7  = _last_valid(ind["MA7"])
+    ma30 = _last_valid(ind["MA30"])
+
+    # Annualized volatility in percent. The std of a single return is NaN,
+    # so with fewer than 2 returns, report 0.0 instead.
+    volatility = (
+        returns.std(ddof=1) * math.sqrt(PERIODS_PER_YEAR[interval]) * 100
+        if len(returns) > 1
+        else 0.0
+    )
+
+    
+
+    running_peak = close.cummax()
+    drawdown     = close / running_peak - 1
+    max_drawdown = drawdown.min() * 100
+
+    best_period = {
+    "date": returns.idxmax().strftime("%Y-%m-%d"),
+    "return_pct": round(float(returns.max()) * 100, 2),
+    }
+
+    worst_period = {
+    "date": returns.idxmin().strftime("%Y-%m-%d"),
+    "return_pct": round(float(returns.min()) * 100, 2),
+    }
+
+    # Store the signal instead of returning it: it's one entry in the dict below.
+    # `is None` (not `not ma7`) so an average of exactly 0.0 isn't treated as missing.
+    if ma7 is None or ma30 is None:
+        trend = "insufficient data"
+    elif end_price > ma30 and ma7 > ma30:
+        trend = "bullish"
+    elif end_price < ma30 and ma7 < ma30:
+        trend = "bearish"
+    else:
+        trend = "mixed"
+
+    def _date(ts) -> str:
+        return pd.Timestamp(ts).strftime("%Y-%m-%d")
+
+    # float()/int() turn numpy numbers into plain Python ones, so this converts to JSON.
+    return {
+        "start_price": round(float(start_price), 4),
+        "end_price": round(float(end_price), 4),
+        "return_pct": round(float(return_pct), 2),
+        "high": round(float(high), 4),
+        "high_date": _date(high_date),
+        "low": round(float(low), 4),
+        "low_date": _date(low_date),
+        "ma7": ma7,
+        "ma30": ma30,
+        "volatility_annualized_pct": round(float(volatility), 2),
+        "max_drawdown_pct": round(float(max_drawdown), 2),
+        "best_period": best_period,
+        "worst_period": worst_period,
+        "trend_signal": trend,
+        "data_points": int(len(close)),
+    }
+    
+
+
+
+
+
+
 
 
 def build_chart(df: pd.DataFrame, ticker: str, interval: str, out_dir: Path) -> Path:
@@ -194,4 +299,50 @@ def build_chart(df: pd.DataFrame, ticker: str, interval: str, out_dir: Path) -> 
         - The server can be started from any working directory. How does that
           affect where you save the file?
     """
-    raise NotImplementedError
+    # Add MA7, MA30 and the band columns, and use the dates as the x-axis.
+    ind = add_indicators(df)
+    x   = ind.index
+    # Two stacked panels sharing one date axis: price on top (75%), volume below (25%).
+    fig = make_subplots(rows=2, cols=1, shared_xaxes=True, row_heights=[0.75, 0.25])
+
+    # TOP panel (row 1)
+    # a. Upper band: an invisible line (width 0) that the fill below reaches up to.
+    fig.add_trace(
+        go.Scatter(x=x, y=ind["BandUpper"], line=dict(width=0), showlegend=False, hoverinfo="skip"),
+        row=1, col=1,
+    )
+    # b. Lower band: "tonexty" shades from this line up to the previous trace (the upper band).
+    fig.add_trace(
+        go.Scatter(
+            x=x, y=ind["BandLower"], line=dict(width=0), fill="tonexty",
+            fillcolor="rgba(120,120,120,0.15)", name="±2σ band (30)", hoverinfo="skip",
+        ),
+        row=1, col=1,
+    )
+    # c-e. Price and moving averages, drawn on top of the band.
+    fig.add_trace(go.Scatter(x=x, y=ind["Close"], name="Close", line=dict(width=2)), row=1, col=1)
+    fig.add_trace(go.Scatter(x=x, y=ind["MA7"], name="MA7", line=dict(dash="dot")), row=1, col=1)
+    fig.add_trace(go.Scatter(x=x, y=ind["MA30"], name="MA30", line=dict(dash="dash")), row=1, col=1)
+
+    # BOTTOM panel (row 2): volume bars.
+    fig.add_trace(go.Bar(x=x, y=ind["Volume"], name="Volume", opacity=0.5), row=2, col=1)
+
+    # Title and layout. "x unified" shows every series' value for the hovered date.
+    fig.update_layout(
+        title=f"{ticker} — {interval} close with moving averages",
+        hovermode="x unified",
+        template="plotly_white",
+        legend=dict(orientation="h", y=1.08),
+    )
+    fig.update_yaxes(title_text="Price", row=1, col=1)
+    fig.update_yaxes(title_text="Volume", row=2, col=1)
+
+    # Create the folder if needed; exist_ok=True means no error if it already exists.
+    out_dir.mkdir(parents=True, exist_ok=True)
+    # The name includes the dates and interval, so different requests don't overwrite
+    # each other, while the same request overwrites its own file.
+    first, last = x[0].strftime("%Y-%m-%d"), x[-1].strftime("%Y-%m-%d")
+    path = out_dir / f"{ticker}_{first}_{last}_{interval}.html"
+    # "cdn" loads Plotly from the internet instead of embedding it, keeping the file small.
+    fig.write_html(path, include_plotlyjs="cdn")
+    return path
