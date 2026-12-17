@@ -1,0 +1,508 @@
+=====================================================================
+  BLUEPRINT: 5 NEW TOOLS FOR THE FINANCIAL ANALYST MCP SERVER
+=====================================================================
+
+Build in this order. Each tool reuses what came before it.
+
+  Step 0. Shared groundwork        (helpers every new tool needs)
+  Tool 1. compare_stocks           (several tickers side by side)
+  Tool 2. benchmark_stock          (stock vs the market: beta, alpha)
+  Tool 3. technical_indicators     (RSI, MACD, support/resistance)
+  Tool 4. company_fundamentals     (P/E, margins, debt: new data source)
+  Tool 5. analyze_portfolio        (a set of holdings as one investment)
+
+After all 5, the server has 7 tools. That's a good limit: every tool
+description uses some of the AI's context, and too many similar tools
+make it more likely to pick the wrong one.
+
+
+---------------------------------------------------------------------
+NEW FILE LAYOUT
+---------------------------------------------------------------------
+
+financial_analyst/
+    data.py           + clean_ticker, fetch_many, align_closes     (Step 0)
+    analysis.py       + risk_ratios; compute_metrics gains Sharpe  (Step 0)
+    comparison.py     NEW: compare_stocks, benchmark_stock,
+                           analyze_portfolio, build_comparison_chart
+    technicals.py     NEW: rsi, macd, crossovers, support_resistance,
+                           technical_summary
+    fundamentals.py   NEW: get_fundamentals
+server.py             + 5 thin @mcp.tool() wrappers
+tests/
+    test_comparison.py    NEW
+    test_technicals.py    NEW
+    test_fundamentals.py  NEW (fakes yfinance, so no network)
+
+The rule stays the same as before: all logic lives in financial_analyst/
+(no MCP imports there), and server.py only validates, calls, converts
+errors to ToolError, and returns a dict.
+
+
+=====================================================================
+STEP 0: SHARED GROUNDWORK
+=====================================================================
+
+New constants
+-------------
+  MAX_TICKERS        = 5        (compare_stocks)
+  MAX_HOLDINGS       = 10       (analyze_portfolio)
+  DEFAULT_BENCHMARK  = "SPY"    (an ETF that tracks the S&P 500)
+  RISK_FREE_RATE     = 0.0      (annual; keep 0 for simplicity, or make
+                                 it a parameter, e.g. 0.04 for 4%)
+
+0a. clean_ticker(ticker) -> str                              data.py
+-------------------------------------------------------------------
+  Pull the ticker logic out of validate_request so tools without dates
+  (company_fundamentals) can reuse it.
+    - (ticker or "").strip().upper()
+    - empty -> MarketDataError
+  Then make validate_request call clean_ticker.
+
+0b. fetch_many(tickers, start_date, end_date, interval)       data.py
+-------------------------------------------------------------------
+  INPUT   tickers: list[str]
+  OUTPUT  (frames, errors)
+            frames: dict[str, DataFrame]   ticker -> fetch_price_history result
+            errors: dict[str, str]         ticker -> error message
+  STEPS
+    1. Clean every ticker, remove duplicates, keep the order given.
+    2. For each: try fetch_price_history; on MarketDataError store the
+       message in errors and carry on.
+  WHY RETURN ERRORS INSTEAD OF RAISING?
+    One bad ticker in "AAPL, MSFT, TYPO" shouldn't sink the whole
+    request. The tool decides what's fatal.
+  LATER OPTIMIZATION
+    yf.download([...]) fetches many tickers in one request.
+
+0c. align_closes(frames) -> DataFrame                         data.py
+-------------------------------------------------------------------
+  OUTPUT  one column per ticker holding its Close, rows = dates.
+  STEPS
+    pd.concat({t: df["Close"] for t, df in frames.items()}, axis=1)
+    then .dropna() so only dates where EVERY ticker traded remain.
+  WHY
+    Different stocks can have different trading days (listings,
+    halts, foreign exchanges). Comparing returns on mismatched dates
+    gives wrong correlations and betas.
+
+0d. risk_ratios(returns, interval, rf=RISK_FREE_RATE)     analysis.py
+-------------------------------------------------------------------
+  INPUT   returns: Series of period returns (fractions, NaN dropped)
+  OUTPUT  {"sharpe_ratio": float | None, "sortino_ratio": float | None}
+  FORMULAS (P = PERIODS_PER_YEAR[interval])
+    annual_return  = returns.mean() * P
+    annual_vol     = returns.std(ddof=1) * sqrt(P)
+    sharpe         = (annual_return - rf) / annual_vol
+    downside       = returns[returns < 0]
+    downside_vol   = downside.std(ddof=1) * sqrt(P)
+    sortino        = (annual_return - rf) / downside_vol
+  EDGE CASES
+    - fewer than 2 returns            -> both None
+    - annual_vol == 0 (flat prices)   -> sharpe None (no division by 0)
+    - fewer than 2 negative returns   -> sortino None
+  Round to 2 decimals.
+
+  Then add both keys to compute_metrics' output, so analyze_stock
+  reports them for free.
+
+  INTERVIEW
+    - Sharpe vs Sortino: Sortino only penalizes downside swings, since
+      upside "volatility" isn't really risk to an investor.
+    - Rough reading: Sharpe < 1 weak, 1-2 good, > 2 very good.
+
+
+=====================================================================
+TOOL 1: compare_stocks
+=====================================================================
+
+PURPOSE
+  Rank 2-5 stocks over the same window on return, risk and
+  risk-adjusted return.
+
+CORE FUNCTION                                            comparison.py
+  compare_stocks(tickers: list[str], start_date, end_date,
+                 interval="daily") -> dict
+
+TOOL SIGNATURE                                               server.py
+  compare_stocks(tickers: list[str], start_date: str, end_date: str,
+                 interval: str = "daily") -> dict
+
+VALIDATION
+  - 2 <= unique tickers <= MAX_TICKERS, else ValueError
+  - fewer than 2 tickers fetched successfully -> ValueError that
+    includes the per-ticker errors
+
+STEPS
+  1. frames, errors = fetch_many(...)
+  2. For each fetched ticker: m = compute_metrics(df, interval)
+     (now includes sharpe_ratio).
+  3. Build rankings: tickers sorted by return_pct (desc), by
+     sharpe_ratio (desc, None last), by max_drawdown_pct (desc =
+     shallowest drop first).
+  4. closes = align_closes(frames)
+     normalized = closes / closes.iloc[0] * 100
+     -> every line starts at 100, so different price levels compare.
+  5. build_comparison_chart(normalized, ...) -> HTML file.
+
+OUTPUT
+  {
+    "tickers": ["AAPL", "MSFT", "NVDA"],
+    "interval": "daily",
+    "common_first_date": "2025-01-02",
+    "common_last_date":  "2025-06-30",
+    "results": {
+      "AAPL": {"return_pct", "volatility_annualized_pct",
+               "max_drawdown_pct", "sharpe_ratio", "trend_signal"},
+      ...
+    },
+    "rankings": {
+      "by_return":   ["NVDA", "MSFT", "AAPL"],
+      "by_sharpe":   [...],
+      "by_drawdown": [...]
+    },
+    "errors": {"TYPO": "No price data returned for TYPO ..."},
+    "chart_path": "C:\\...\\charts\\compare_AAPL-MSFT-NVDA_..._daily.html"
+  }
+  Keep "results" to the 5 headline metrics, not all 17 from
+  compute_metrics: the response has to stay small.
+
+build_comparison_chart(normalized, interval, out_dir) -> Path
+  One go.Scatter per column, y-axis "Growth of 100", hovermode
+  "x unified". File name: compare_<T1-T2-...>_<first>_<last>_<interval>.html
+
+TESTS (synthetic data)
+  - Two fake stocks, one rising and one falling: by_return order is
+    correct, normalized series both start at exactly 100.
+  - Duplicate tickers ["aapl", "AAPL"] count as one -> ValueError
+    (fewer than 2 unique).
+  - 6 tickers -> ValueError.
+  Tip: put the ranking/normalizing logic in a function that takes
+  `frames` directly, so tests can skip fetch_many entirely.
+
+INTERVIEW
+  - Why align dates before normalizing?
+  - Why rank by Sharpe and not only by return?
+  - Partial failure: skip the bad ticker or fail the request? Trade-offs.
+
+
+=====================================================================
+TOOL 2: benchmark_stock
+=====================================================================
+
+PURPOSE
+  Measure a stock against the market: did it beat it, and how
+  strongly does it move with it?
+
+CORE FUNCTION                                            comparison.py
+  benchmark_stock(ticker, start_date, end_date, interval="daily",
+                  benchmark=DEFAULT_BENCHMARK) -> dict
+
+VALIDATION
+  - ticker == benchmark after cleaning -> ValueError
+  - need at least 3 aligned returns, else ValueError
+
+STEPS
+  1. frames, errors = fetch_many([ticker, benchmark], ...)
+     either missing -> raise MarketDataError with its message.
+  2. closes  = align_closes(frames)
+     returns = closes.pct_change().dropna()
+     rs, rm  = returns[ticker], returns[benchmark]
+  3. Metrics (P = PERIODS_PER_YEAR[interval]):
+       stock_return_pct     = (last / first - 1) * 100   on closes[ticker]
+       benchmark_return_pct = same on closes[benchmark]
+       excess_return_pct    = stock_return_pct - benchmark_return_pct
+       beta        = rs.cov(rm) / rm.var()        (both ddof=1)
+       correlation = rs.corr(rm)
+       r_squared   = correlation ** 2
+       alpha_annualized_pct = (rs.mean() - beta * rm.mean()) * P * 100
+                              (Jensen's alpha with rf = 0)
+       tracking_error_pct   = (rs - rm).std(ddof=1) * sqrt(P) * 100
+  4. Plain-language label:
+       beta > 1.2  -> "more volatile than the market"
+       beta < 0.8  -> "less volatile than the market"
+       otherwise   -> "moves roughly with the market"
+
+OUTPUT
+  {
+    "ticker": "TSLA", "benchmark": "SPY", "interval": "daily",
+    "first_date", "last_date", "data_points",
+    "stock_return_pct", "benchmark_return_pct", "excess_return_pct",
+    "beta", "alpha_annualized_pct", "correlation", "r_squared",
+    "tracking_error_pct", "beta_label", "beat_benchmark": true/false
+  }
+  Round ratios (beta, correlation, r_squared) to 3 decimals,
+  percentages to 2.
+
+EDGE CASES
+  - rm.var() == 0 (flat benchmark, only in tests) -> beta None
+  - weekly/monthly windows that are too short -> the "at least 3
+    returns" check
+
+TESTS
+  - stock returns == benchmark returns -> beta 1, correlation 1,
+    alpha 0, excess 0.
+  - stock returns == 2 * benchmark returns -> beta 2, correlation 1.
+  - stock returns == -1 * benchmark returns -> beta -1, correlation -1.
+  Build these by making the benchmark prices first, then deriving the
+  stock prices from scaled returns with (1 + r).cumprod() * 100.
+
+INTERVIEW
+  - What does beta 1.5 mean? (Market +1% -> stock about +1.5% on average.)
+  - Correlation vs beta: correlation is direction only; beta also
+    includes size of moves.
+  - Why does SPY represent "the market"?
+
+
+=====================================================================
+TOOL 3: technical_indicators
+=====================================================================
+
+PURPOSE
+  Momentum and overbought/oversold signals beyond moving averages.
+
+CORE FUNCTIONS                                            technicals.py
+  rsi(close, period=14) -> Series
+  macd(close, fast=12, slow=26, signal=9) -> DataFrame
+  crossovers(fast, slow) -> list[dict]
+  support_resistance(df, lookback=20) -> dict
+  technical_summary(df) -> dict           (combines the four)
+
+RSI (Relative Strength Index, 0-100)
+  delta    = close.diff()
+  gain     = delta.clip(lower=0)
+  loss     = -delta.clip(upper=0)
+  avg_gain = gain.ewm(alpha=1/period, adjust=False).mean()
+  avg_loss = loss.ewm(alpha=1/period, adjust=False).mean()
+  rs       = avg_gain / avg_loss
+  rsi      = 100 - 100 / (1 + rs)
+  Edge: avg_loss == 0 -> rsi 100 (only gains); handle the divide.
+  Reading: > 70 "overbought", < 30 "oversold", else "neutral".
+  Needs at least period + 1 rows, else report None.
+
+MACD (Moving Average Convergence Divergence)
+  ema_fast  = close.ewm(span=fast, adjust=False).mean()
+  ema_slow  = close.ewm(span=slow, adjust=False).mean()
+  macd_line = ema_fast - ema_slow
+  signal    = macd_line.ewm(span=9, adjust=False).mean()
+  histogram = macd_line - signal
+  Reading: histogram > 0 "bullish momentum", < 0 "bearish momentum".
+  Needs at least slow + signal (35) rows, else None.
+
+crossovers(fast, slow)
+  diff = fast - slow; find rows where the sign of diff changes.
+  Return the most recent 3 as
+    [{"date": "...", "type": "golden_cross"}]   fast crossed above
+    [{"date": "...", "type": "death_cross"}]    fast crossed below
+  Use with MA7 / MA30 from add_indicators.
+  Hint: np.sign(diff).diff() is non-zero exactly where it crosses.
+
+support_resistance(df, lookback=20)
+  support    = lowest Low  over the last `lookback` rows
+  resistance = highest High over the last `lookback` rows
+  distance_to_support_pct    = (close / support - 1) * 100
+  distance_to_resistance_pct = (resistance / close - 1) * 100
+  (A simple version. Real ones use swing points or volume profiles.)
+
+TOOL OUTPUT
+  {
+    "ticker", "interval", "last_date", "last_close",
+    "rsi":  {"value": 72.4, "reading": "overbought"},
+    "macd": {"macd": 3.12, "signal": 2.40, "histogram": 0.72,
+             "reading": "bullish momentum"},
+    "ma_crossovers": [{"date": "2025-05-14", "type": "golden_cross"}],
+    "support_resistance": {"support", "resistance",
+                           "distance_to_support_pct",
+                           "distance_to_resistance_pct"}
+  }
+
+TESTS
+  - Strictly rising prices -> RSI 100.
+  - Strictly falling prices -> RSI 0.
+  - Rising prices -> MACD histogram eventually > 0.
+  - Prices that rise then fall -> exactly one death_cross for a
+    short/long pair.
+  - Fewer than 15 rows -> rsi None, no crash.
+
+INTERVIEW
+  - EMA vs SMA: EMA weights recent prices more, so it reacts faster.
+  - Why is RSI "overbought" not a sell signal? (Strong trends stay
+    overbought for weeks.)
+  - Why adjust=False in ewm? (Matches the standard recursive formula.)
+
+
+=====================================================================
+TOOL 4: company_fundamentals
+=====================================================================
+
+PURPOSE
+  What the company is, and whether its price looks expensive or cheap
+  relative to its business. Uses a different data source: no dates.
+
+CORE FUNCTION                                          fundamentals.py
+  get_fundamentals(ticker: str) -> dict
+
+STEPS
+  1. symbol = clean_ticker(ticker)
+  2. info = yf.Ticker(symbol).info    (a large dict; keys vary)
+  3. Empty dict, or no "longName"/"shortName" and no "marketCap"
+     -> MarketDataError("No company data for ...").
+  4. Pick fields with info.get(key) so missing ones become None.
+     Never let a KeyError escape.
+
+FIELDS (yfinance key -> output key)
+  longName / shortName -> name
+  sector, industry, country
+  marketCap            -> market_cap
+  trailingPE           -> pe_trailing
+  forwardPE            -> pe_forward
+  priceToBook          -> price_to_book
+  revenueGrowth        -> revenue_growth_pct      (fraction -> * 100)
+  profitMargins        -> profit_margin_pct       (fraction -> * 100)
+  debtToEquity         -> debt_to_equity
+  dividendYield        -> dividend_yield_pct      (CHECK UNITS: yfinance
+                                                   has returned this both
+                                                   as a fraction and as a
+                                                   percent across versions;
+                                                   print it for a known
+                                                   stock before scaling)
+  fiftyTwoWeekHigh / fiftyTwoWeekLow -> week52_high / week52_low
+  currentPrice or regularMarketPrice -> current_price
+
+  Add a short "valuation_note", e.g. trailing P/E vs forward P/E:
+  forward < trailing suggests earnings are expected to grow.
+  Keep it factual; no buy/sell language.
+
+OUTPUT
+  {"ticker", "name", "sector", "industry", "market_cap", ...,
+   "missing_fields": ["debt_to_equity"], "as_of": "2026-12-16"}
+  "missing_fields" tells the AI which numbers it must not guess.
+
+TESTS (no network)
+  Use pytest's monkeypatch to replace yf.Ticker with a fake object
+  whose .info is a dict you control:
+  - full dict -> every field mapped and scaled correctly
+  - dict missing debtToEquity -> value None, listed in missing_fields
+  - empty dict -> MarketDataError
+
+INTERVIEW
+  - Trailing vs forward P/E.
+  - Why "missing_fields" matters for an LLM. (It prevents filling
+    gaps with made-up numbers.)
+  - How would you cache this? (Fundamentals change quarterly: a
+    cache with a ~1 day expiry is plenty.)
+
+
+=====================================================================
+TOOL 5: analyze_portfolio
+=====================================================================
+
+PURPOSE
+  Treat a set of holdings as one investment: total performance, risk,
+  and where the risk comes from.
+
+CORE FUNCTION                                            comparison.py
+  analyze_portfolio(holdings: dict[str, float], start_date, end_date,
+                    interval="daily") -> dict
+
+VALIDATION
+  - 1 <= len(holdings) <= MAX_HOLDINGS
+  - every share count > 0
+  - duplicate tickers after cleaning ("aapl" and "AAPL") -> merge by
+    adding the shares
+  - any ticker fails to fetch -> MarketDataError naming it (unlike
+    compare_stocks, a portfolio with a missing holding is wrong, so
+    fail rather than skip)
+
+STEPS
+  1. frames = fetch_many(...); closes = align_closes(frames)
+  2. values = closes * shares     (each column times its share count)
+     total  = values.sum(axis=1)  (portfolio value per date)
+  3. Portfolio metrics: reuse compute_metrics on
+       pd.DataFrame({"Close": total})
+     plus risk_ratios. No new math needed.
+  4. Per holding:
+       start_value, end_value
+       weight_pct        = end_value / total.iloc[-1] * 100
+       contribution_pct  = (end_value - start_value) / total.iloc[0] * 100
+       (contributions add up to the portfolio's return_pct)
+  5. Diversification:
+       corr = closes.pct_change().dropna().corr()
+       avg_pairwise = mean of the upper triangle (exclude the 1.0s)
+       > 0.7 -> "low diversification: holdings move closely together"
+       Single holding -> "not diversified: one holding"
+  6. Concentration warning if any weight_pct > 40.
+
+OUTPUT
+  {
+    "holdings": {"AAPL": 10, "MSFT": 5},
+    "first_date", "last_date", "interval",
+    "start_value", "end_value",
+    "portfolio": {"return_pct", "volatility_annualized_pct",
+                  "max_drawdown_pct", "sharpe_ratio"},
+    "positions": {"AAPL": {"start_value", "end_value",
+                           "return_pct", "weight_pct",
+                           "contribution_pct"}, ...},
+    "correlation_matrix": {"AAPL": {"MSFT": 0.62}, ...},
+    "avg_pairwise_correlation": 0.62,
+    "warnings": ["AAPL is 58% of the portfolio"]
+  }
+
+TESTS
+  - One holding: portfolio return_pct == that stock's return_pct.
+  - Two holdings: weight_pct values sum to 100;
+    contribution_pct values sum to the portfolio return_pct.
+  - Two identical price series -> avg correlation 1 -> warning.
+  - shares 0 or negative -> ValueError.
+
+INTERVIEW
+  - Why can portfolio volatility be lower than every single holding's?
+    (Diversification: imperfectly correlated moves partly cancel.)
+  - Weight vs contribution: a small position with a huge return can
+    contribute more than a big flat one.
+  - Shares vs dollar weights as input: trade-offs.
+
+
+=====================================================================
+server.py: THE 5 NEW TOOL WRAPPERS
+=====================================================================
+
+Same pattern as analyze_stock:
+
+  @mcp.tool()
+  def compare_stocks(tickers: list[str], start_date: str, end_date: str,
+                     interval: str = "daily") -> dict:
+      """<short, accurate description the AI reads>"""
+      try:
+          return comparison.compare_stocks(...)
+      except ValueError as exc:            # includes MarketDataError
+          raise ToolError(str(exc)) from exc
+
+  Type hints become the tool's JSON schema automatically:
+    list[str]         -> array of strings
+    dict[str, float]  -> object with number values
+
+  Tool descriptions: say WHEN to use each tool, so the AI picks
+  correctly, e.g.
+    compare_stocks:       "Use for 2-5 tickers ... For one stock use
+                           analyze_stock."
+    benchmark_stock:      "Use when asked whether a stock beat the
+                           market ..."
+    company_fundamentals: "Company facts and valuation, not price
+                           history ..."
+
+  Also update the server `instructions` to list all 7 tools in one
+  line each.
+
+
+=====================================================================
+DEFINITION OF DONE (per tool)
+=====================================================================
+  [ ] core function in financial_analyst/, no MCP imports
+  [ ] interview-style docstring (QUESTION / INPUT / OUTPUT / ...)
+  [ ] offline tests pass (no network)
+  [ ] @mcp.tool() wrapper with ToolError conversion
+  [ ] live check in the Python shell
+  [ ] checked over MCP (tools/list shows it, a call succeeds, a bad
+      input returns a readable error)
+  [ ] ARCHITECTURE.txt + README updated

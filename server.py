@@ -1,4 +1,5 @@
-"""MCP server exposing two tools: fetch_market_data and analyze_stock.
+"""MCP server exposing four tools: fetch_market_data, analyze_stock, compare_stocks
+and benchmark_stock.
 
 Run directly (stdio transport):   python server.py
 Inspect with the MCP dev UI:      mcp dev server.py
@@ -17,6 +18,7 @@ from pathlib import Path
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 
+from financial_analyst import comparison
 from financial_analyst.analysis import build_chart, compute_metrics
 from financial_analyst.data import fetch_price_history, to_records
 
@@ -30,9 +32,10 @@ MAX_ROWS = 500
 mcp = MCPServer(
     "financial-analyst",
     instructions=(
-        "Financial analyst tools. Use analyze_stock for summaries and trends; use "
-        "fetch_market_data only when raw prices are needed. Report only numbers the "
-        "tools return - never invent prices or metrics."
+        "Financial analyst tools. Use analyze_stock for one stock's summary and trend; "
+        "compare_stocks for 2-5 stocks side by side; benchmark_stock to check a stock "
+        "against the market; fetch_market_data only when raw prices are needed. "
+        "Report only numbers the tools return - never invent prices or metrics."
     ),
 )
 
@@ -239,6 +242,93 @@ def analyze_stock(
         # A Path object can't go into JSON, so send it as text.
         "chart_path": str(chart_path),
     }
+
+
+# ---------------------------------------------------------------------------
+# QUESTION
+#     Implement the MCP tool compare_stocks(tickers, start_date, end_date, interval).
+#
+# REQUIREMENTS
+#     - Call comparison.compare_stocks(...) and pass out_dir=CHART_DIR, so charts
+#       are saved next to this file.
+#     - Convert ValueError (MarketDataError included) to ToolError with the same
+#       message, chained with `from exc` - the same pattern as _load.
+#     - Return the dict unchanged.
+#
+# FOLLOW-UP
+#     - The type hint `list[str]` becomes part of the tool's JSON schema. What does
+#       the AI see for this parameter?
+#     - Why does the docstring below say when NOT to use this tool?
+# ---------------------------------------------------------------------------
+@mcp.tool()
+def compare_stocks(
+    tickers: list[str], start_date: str, end_date: str, interval: str = "daily"
+) -> dict:
+    """Compare 2-5 stocks over the same date range and save one chart of them.
+
+    Args:
+        tickers: 2 to 5 stock symbols, e.g. ["AAPL", "MSFT", "NVDA"].
+        start_date: First date, YYYY-MM-DD (inclusive).
+        end_date: Last date, YYYY-MM-DD (inclusive).
+        interval: "daily", "weekly", or "monthly".
+
+    Returns, for each ticker: return_pct, annualized volatility %, max drawdown %,
+    Sharpe ratio and trend_signal; rankings by return, Sharpe and drawdown; the
+    date range all tickers share; `errors` for any symbol that could not be
+    fetched; and chart_path (an HTML chart with every stock starting at 100).
+    For a single stock, use analyze_stock instead.
+    """
+    # Bad input (wrong ticker count, no data, bad dates) becomes a ToolError the LLM
+    # can read and fix. Charts go next to this file, whatever the working directory.
+    try:
+        return comparison.compare_stocks(
+            tickers, start_date, end_date, interval, out_dir=CHART_DIR
+        )
+    except ValueError as exc:  # includes MarketDataError
+        raise ToolError(str(exc)) from exc
+
+
+# ---------------------------------------------------------------------------
+# QUESTION
+#     Implement the MCP tool benchmark_stock(ticker, start_date, end_date,
+#     interval, benchmark).
+#
+# REQUIREMENTS
+#     - Call comparison.benchmark_stock(...).
+#     - Convert ValueError (MarketDataError included) to ToolError, as above.
+#     - Return the dict unchanged.
+#
+# FOLLOW-UP
+#     - benchmark has a default of "SPY". When should the AI override it?
+# ---------------------------------------------------------------------------
+@mcp.tool()
+def benchmark_stock(
+    ticker: str,
+    start_date: str,
+    end_date: str,
+    interval: str = "daily",
+    benchmark: str = "SPY",
+) -> dict:
+    """Compare one stock against a market benchmark (default SPY, the S&P 500).
+
+    Args:
+        ticker: Stock symbol, e.g. "TSLA".
+        start_date: First date, YYYY-MM-DD (inclusive).
+        end_date: Last date, YYYY-MM-DD (inclusive).
+        interval: "daily", "weekly", or "monthly".
+        benchmark: Benchmark symbol. Default "SPY"; e.g. "QQQ" for tech.
+
+    Returns stock and benchmark return %, excess return %, beat_benchmark,
+    beta (how strongly the stock moves with the market), annualized alpha %,
+    correlation, r_squared, tracking error % and a plain-language beta_label.
+    Use when asked whether a stock beat or tracks the market.
+    """
+    try:
+        return comparison.benchmark_stock(
+            ticker, start_date, end_date, interval, benchmark=benchmark
+        )
+    except ValueError as exc:  # includes MarketDataError
+        raise ToolError(str(exc)) from exc
 
 
 if __name__ == "__main__":

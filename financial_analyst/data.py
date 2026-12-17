@@ -280,3 +280,138 @@ def to_records(df: pd.DataFrame) -> list[dict]:
     out.columns = [c.lower() for c in out.columns]
     # Round to keep the payload small, then build one dict per row.
     return out.round(4).to_dict(orient="records")
+
+
+# =====================================================================
+# MULTI-TICKER HELPERS (used by compare_stocks and benchmark_stock)
+# =====================================================================
+
+
+def clean_ticker(ticker: str) -> str:
+    """
+    QUESTION
+        Implement clean_ticker(ticker). It normalizes one ticker symbol.
+
+    INPUT
+        ticker : str - e.g. " aapl ", "Msft". May be None.
+
+    OUTPUT
+        str - stripped of whitespace and upper-cased, e.g. "AAPL".
+
+    REQUIREMENTS
+        - None, "" and "   " raise MarketDataError with a helpful message.
+
+    EXAMPLES
+        clean_ticker(" aapl ")  -> "AAPL"
+        clean_ticker(None)      -> MarketDataError
+        clean_ticker("   ")     -> MarketDataError
+
+    OPTIONAL REFACTOR
+        validate_request does the same thing in its first lines. Once this
+        works, make validate_request call clean_ticker, so the rule lives in
+        one place.
+    """
+    # `or ""` turns None into an empty string, so .strip() can't crash on it.
+    symbol = (ticker or "").strip().upper()
+    if not symbol:
+        raise MarketDataError("ticker must be a non-empty string, e.g. 'AAPL'")
+    return symbol
+
+
+def fetch_many(
+    tickers: list[str], start_date: str, end_date: str, interval: str = "daily"
+) -> tuple[dict[str, pd.DataFrame], dict[str, str]]:
+    """
+    QUESTION
+        Implement fetch_many(tickers, start_date, end_date, interval). It fetches
+        price history for several tickers, and keeps going when one of them fails.
+
+    INPUT
+        tickers    : list[str] - e.g. ["aapl", "MSFT", "TYPO"]
+        start_date, end_date, interval : same as fetch_price_history
+
+    OUTPUT
+        A tuple (frames, errors):
+            frames : dict[str, DataFrame] - cleaned ticker -> fetch_price_history result,
+                                            in the order the tickers were given
+            errors : dict[str, str]       - ticker -> error message, for every failure
+
+    REQUIREMENTS
+        1. Clean each ticker with clean_ticker. If cleaning fails, record the
+           error under str(ticker) and move on.
+        2. Skip duplicates after cleaning: ["aapl", "AAPL"] is fetched once.
+        3. Call fetch_price_history for each. If it raises MarketDataError, record
+           str(exc) under the ticker and move on. Do NOT catch other exceptions.
+        4. Never raise because one ticker failed.
+
+    EXAMPLE
+        frames, errors = fetch_many(["aapl", "MSFT", "AAPL", "TYPO"], "2025-01-01", "2025-06-30")
+        list(frames)  -> ["AAPL", "MSFT"]
+        list(errors)  -> ["TYPO"]
+
+    FOLLOW-UP
+        - Why return the errors instead of raising on the first failure?
+        - Why preserve the order the user gave?
+        - This makes one network request per ticker. How could yf.download help?
+    """
+    frames: dict[str, pd.DataFrame] = {}
+    errors: dict[str, str] = {}
+
+    for raw in tickers:
+        # A blank or None ticker is recorded under its original value.
+        try:
+            symbol = clean_ticker(raw)
+        except MarketDataError as exc:
+            errors[str(raw)] = str(exc)
+            continue
+
+        # "aapl" and "AAPL" are the same stock: fetch it once.
+        if symbol in frames or symbol in errors:
+            continue
+
+        # One bad ticker shouldn't stop the others, so record it and move on.
+        # Only MarketDataError is caught: anything else is a real bug.
+        try:
+            frames[symbol] = fetch_price_history(symbol, start_date, end_date, interval)
+        except MarketDataError as exc:
+            errors[symbol] = str(exc)
+
+    return frames, errors
+
+
+def align_closes(frames: dict[str, pd.DataFrame]) -> pd.DataFrame:
+    """
+    QUESTION
+        Implement align_closes(frames). It puts several stocks' closing prices
+        side by side, on the dates they ALL traded.
+
+    INPUT
+        frames : dict[str, DataFrame] - ticker -> price table with a "Close" column
+                                        and a Date index (output of fetch_many)
+
+    OUTPUT
+        pandas.DataFrame
+            columns : one per ticker, in the same order as frames
+            index   : only the dates present in EVERY frame, sorted ascending
+            values  : that ticker's Close on that date
+
+    REQUIREMENTS
+        - Rows where any ticker is missing a price are dropped.
+        - Do not modify the input frames.
+
+    EXAMPLE
+        frames["A"] has 2024-01-01, 2024-01-02, 2024-01-03
+        frames["B"] has             2024-01-02, 2024-01-03, 2024-01-04
+        align_closes(frames) -> rows 2024-01-02 and 2024-01-03, columns ["A", "B"]
+
+    HINT
+        pd.concat({...}, axis=1) lines up Series by their index.
+
+    FOLLOW-UP
+        - Why would two stocks have different trading days?
+        - What goes wrong in a correlation or beta if the dates don't line up?
+    """
+    # concat lines the Close columns up by date (the index); a date missing from
+    # one stock becomes NaN there, and dropna() keeps only dates ALL stocks traded.
+    closes = pd.concat({symbol: df["Close"] for symbol, df in frames.items()}, axis=1)
+    return closes.dropna().sort_index()

@@ -19,6 +19,10 @@ from .data import PERIODS_PER_YEAR
 SHORT_WINDOW = 7
 LONG_WINDOW = 30
 
+# Given: annual risk-free rate used by the Sharpe and Sortino ratios (0.04 = 4%).
+# Kept at 0 for simplicity.
+RISK_FREE_RATE = 0.0
+
 
 def add_indicators(df: pd.DataFrame) -> pd.DataFrame:
     """
@@ -346,3 +350,74 @@ def build_chart(df: pd.DataFrame, ticker: str, interval: str, out_dir: Path) -> 
     # "cdn" loads Plotly from the internet instead of embedding it, keeping the file small.
     fig.write_html(path, include_plotlyjs="cdn")
     return path
+
+
+def risk_ratios(
+    returns: pd.Series, interval: str = "daily", rf: float = RISK_FREE_RATE
+) -> dict:
+    """
+    QUESTION
+        Implement risk_ratios(returns, interval, rf). It measures whether a
+        stock's return was worth the risk taken to get it.
+
+    INPUT
+        returns  : pandas.Series - period returns as fractions (0.01 = +1%),
+                                   NaN already removed
+        interval : str   - "daily" | "weekly" | "monthly"
+        rf       : float - annual risk-free rate as a fraction (default RISK_FREE_RATE)
+
+    OUTPUT
+        {"sharpe_ratio": float | None, "sortino_ratio": float | None}
+        Each rounded to 2 decimals, as a plain Python float.
+
+    FORMULAS  (P = PERIODS_PER_YEAR[interval])
+        annual_return = mean(returns) * P
+        annual_vol    = std(returns, ddof=1) * sqrt(P)
+        sharpe        = (annual_return - rf) / annual_vol
+
+        downside      = only the negative returns
+        downside_vol  = std(downside, ddof=1) * sqrt(P)
+        sortino       = (annual_return - rf) / downside_vol
+
+    REQUIREMENTS
+        - interval not in PERIODS_PER_YEAR      -> ValueError
+        - fewer than 2 returns                  -> both None
+        - annual_vol == 0 (prices never moved)  -> sharpe None  (no division by zero)
+        - fewer than 2 negative returns, or
+          downside_vol == 0                     -> sortino None
+
+    EXAMPLES
+        risk_ratios(pd.Series([0.01]))              -> {"sharpe_ratio": None, "sortino_ratio": None}
+        risk_ratios(pd.Series([0.01, 0.01, 0.01]))  -> {"sharpe_ratio": None, "sortino_ratio": None}
+
+    FOLLOW-UP
+        - What does a Sharpe ratio of 1.5 mean? Roughly what counts as good?
+        - Why does Sortino only use the negative returns?
+        - Why subtract the risk-free rate at all?
+        - OPTIONAL: add both ratios to compute_metrics' output, so analyze_stock
+          reports them too.
+    """
+    if interval not in PERIODS_PER_YEAR:
+        raise ValueError(f"interval must be one of {sorted(PERIODS_PER_YEAR)}, got {interval!r}")
+
+    ratios = {"sharpe_ratio": None, "sortino_ratio": None}
+    # A standard deviation needs at least 2 values.
+    if len(returns) < 2:
+        return ratios
+
+    periods = PERIODS_PER_YEAR[interval]
+    annual_return = returns.mean() * periods
+    annual_vol = returns.std(ddof=1) * math.sqrt(periods)
+
+    # Prices that never moved have no volatility: the ratio is undefined, not infinite.
+    if annual_vol > 0:
+        ratios["sharpe_ratio"] = round(float((annual_return - rf) / annual_vol), 2)
+
+    # Sortino only counts the bad days as risk.
+    downside = returns[returns < 0]
+    if len(downside) >= 2:
+        downside_vol = downside.std(ddof=1) * math.sqrt(periods)
+        if downside_vol > 0:
+            ratios["sortino_ratio"] = round(float((annual_return - rf) / downside_vol), 2)
+
+    return ratios
