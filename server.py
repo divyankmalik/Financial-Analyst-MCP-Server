@@ -1,5 +1,5 @@
-"""MCP server exposing four tools: fetch_market_data, analyze_stock, compare_stocks
-and benchmark_stock.
+"""MCP server exposing six tools: fetch_market_data, analyze_stock, compare_stocks,
+benchmark_stock, technical_indicators and company_fundamentals.
 
 Run directly (stdio transport):   python server.py
 Inspect with the MCP dev UI:      mcp dev server.py
@@ -18,7 +18,7 @@ from pathlib import Path
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 
-from financial_analyst import comparison
+from financial_analyst import comparison, fundamentals, technicals
 from financial_analyst.analysis import build_chart, compute_metrics
 from financial_analyst.data import fetch_price_history, to_records
 
@@ -34,8 +34,11 @@ mcp = MCPServer(
     instructions=(
         "Financial analyst tools. Use analyze_stock for one stock's summary and trend; "
         "compare_stocks for 2-5 stocks side by side; benchmark_stock to check a stock "
-        "against the market; fetch_market_data only when raw prices are needed. "
-        "Report only numbers the tools return - never invent prices or metrics."
+        "against the market; technical_indicators for RSI, MACD, crossovers and "
+        "support/resistance; company_fundamentals for company facts and valuation "
+        "(P/E, margins, debt); fetch_market_data only when raw prices are needed. "
+        "Report only numbers the tools return - never invent prices or metrics, and "
+        "say so when a field is listed in missing_fields."
     ),
 )
 
@@ -327,6 +330,51 @@ def benchmark_stock(
         return comparison.benchmark_stock(
             ticker, start_date, end_date, interval, benchmark=benchmark
         )
+    except ValueError as exc:  # includes MarketDataError
+        raise ToolError(str(exc)) from exc
+
+
+@mcp.tool()
+def technical_indicators(
+    ticker: str, start_date: str, end_date: str, interval: str = "daily"
+) -> dict:
+    """Technical indicators for one stock: RSI, MACD, MA7/MA30 crossovers, and
+    support/resistance.
+
+    Args:
+        ticker: Stock symbol, e.g. "NVDA".
+        start_date: First date, YYYY-MM-DD (inclusive).
+        end_date: Last date, YYYY-MM-DD (inclusive).
+        interval: "daily", "weekly", or "monthly".
+
+    Returns rsi {value, reading: overbought/oversold/neutral}, macd {macd, signal,
+    histogram, reading: bullish/bearish momentum}, the most recent ma_crossovers
+    (golden_cross / death_cross with dates), and support/resistance levels with
+    the % distance from the last close. Indicators are computed as of end_date.
+    Use a window of at least ~3 months of daily data: RSI needs 15 periods and
+    MACD 35, otherwise that section is null. These are signals, not advice.
+    """
+    try:
+        return technicals.technical_indicators(ticker, start_date, end_date, interval)
+    except ValueError as exc:  # includes MarketDataError
+        raise ToolError(str(exc)) from exc
+
+
+@mcp.tool()
+def company_fundamentals(ticker: str) -> dict:
+    """Company facts and valuation ratios (current, not historical).
+
+    Args:
+        ticker: Stock symbol, e.g. "AAPL".
+
+    Returns name, sector, industry, country, market_cap, current_price, 52-week
+    high/low, trailing and forward P/E, price_to_book, revenue_growth_pct,
+    profit_margin_pct, debt_to_equity (a ratio, e.g. 0.84), dividend_yield_pct,
+    a factual valuation_note, and missing_fields: values Yahoo did not provide,
+    which must not be guessed. For price performance, use analyze_stock.
+    """
+    try:
+        return fundamentals.get_fundamentals(ticker)
     except ValueError as exc:  # includes MarketDataError
         raise ToolError(str(exc)) from exc
 
